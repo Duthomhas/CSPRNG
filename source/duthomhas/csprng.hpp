@@ -21,6 +21,33 @@
 //-------------------------------------------------------------------------------------------------
 namespace duthomhas
 {
+  namespace detail
+  {
+    template <typename T>
+    struct is_mutable_fundamental_ptr : std::false_type { };
+
+    template <typename T>
+    struct is_mutable_fundamental_ptr <T*>
+      : std::integral_constant <bool, !std::is_const <T>::value && std::is_fundamental <T>::value> { };
+
+    template <typename T>
+    struct has_contiguous_fundamental_data
+    {
+      template <typename U>
+      static auto test( int )
+        -> typename std::enable_if <
+             is_mutable_fundamental_ptr <decltype( std::declval <U&>().data() )>::value
+             && std::is_convertible <decltype( std::declval <U&>().size() ), std::size_t>::value,
+             std::true_type
+           >::type;
+
+      template <typename U>
+      static std::false_type test( ... );
+
+      enum : bool { value = decltype( test <T>( 0 ) )::value };
+    };
+  }
+
   struct csprng
   {
     // Standard C++ Library PRNG boilerplate  . . . . . . . . . . . . . . . . . . . . . .
@@ -54,10 +81,32 @@ namespace duthomhas
       //   object may get confused by the conversion operators in the main class. )
 
       template <typename Iterator>
-      void generate( Iterator begin, Iterator end )
+      void generate_impl( Iterator begin, Iterator end, std::random_access_iterator_tag )
+      {
+        long buffer[ 64 ];
+        while (begin != end)
+        {
+          std::size_t remaining = static_cast <std::size_t> ( end - begin );
+          std::size_t chunk     = remaining < 64 ? remaining : 64;
+          if (!csprng_get( internal, buffer, chunk * sizeof(long) ))
+            for (std::size_t i = 0; i < chunk; ++i)
+              buffer[ i ] = 0;
+          for (std::size_t i = 0; i < chunk; ++i)
+            *begin++ = buffer[ i ];
+        }
+      }
+
+      template <typename Iterator, typename Tag>
+      void generate_impl( Iterator begin, Iterator end, Tag )
       {
         while (begin != end)
           *begin++ = csprng_get_int( internal );
+      }
+
+      template <typename Iterator>
+      void generate( Iterator begin, Iterator end )
+      {
+        generate_impl( begin, end, typename std::iterator_traits <Iterator>::iterator_category() );
       }
 
       std::size_t size() const { return seed_seq_size; }
@@ -65,8 +114,18 @@ namespace duthomhas
       template <typename Iterator>
       void param( Iterator dest ) const
       {
-        for (auto n = seed_seq_size; n--; )
-          *dest++ = csprng_get_int( internal );
+        long buffer[ 64 ];
+        std::size_t remaining = seed_seq_size;
+        while (remaining > 0)
+        {
+          std::size_t chunk = remaining < 64 ? remaining : 64;
+          if (!csprng_get( internal, buffer, chunk * sizeof(long) ))
+            for (std::size_t i = 0; i < chunk; ++i)
+              buffer[ i ] = 0;
+          for (std::size_t i = 0; i < chunk; ++i)
+            *dest++ = buffer[ i ];
+          remaining -= chunk;
+        }
       }
 
       CSPRNG& internal;
@@ -163,8 +222,7 @@ namespace duthomhas
     typename std::enable_if <is_iterable <Iterable> ::value, Iterable&> ::type
     operator () ( Iterable&& value )
     {
-      for (auto& v : value)
-        operator () ( v );
+      fill_iterable_impl( value, 0 );
       return value;
     }
 
@@ -180,6 +238,35 @@ namespace duthomhas
     }
 
   private:
+    template <typename T, std::size_t N>
+    typename std::enable_if <std::is_fundamental <T>::value && !std::is_const <T>::value>::type
+    fill_iterable_impl( T (&array)[ N ], int )
+    {
+      operator () ( array, N );
+    }
+
+    template <typename CharT, typename Traits, typename Alloc>
+    typename std::enable_if <std::is_fundamental <CharT>::value>::type
+    fill_iterable_impl( std::basic_string <CharT, Traits, Alloc>& value, int )
+    {
+      if (!value.empty())
+        operator () ( &value[ 0 ], value.size() );
+    }
+
+    template <typename Container>
+    typename std::enable_if <detail::has_contiguous_fundamental_data <Container>::value>::type
+    fill_iterable_impl( Container& value, long )
+    {
+      if (value.size() != 0)
+        operator () ( value.data(), value.size() );
+    }
+
+    template <typename Iterable>
+    void fill_iterable_impl( Iterable& value, ... )
+    {
+      for (auto& v : value)
+        operator () ( v );
+    }
     // Internal state is hidden from user . . . . . . . . . . . . . . . . . . . . . . . .
     CSPRNG internal;
     
